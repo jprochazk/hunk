@@ -1,0 +1,89 @@
+# hunk
+
+Review a Git, jj, or GitHub diff one hunk at a time. The UI uses `/dev/tty`.
+When you quit with `q`, hunk prints your comments to stdout. It does not edit
+source files or post comments to GitHub.
+
+## Build
+
+Run `cargo build --release` in this directory. The binary is
+`target/release/hunk`. On Linux, the build needs pkg-config and the D-Bus
+development files. The Nix flake builds for x86_64 Linux and Apple silicon.
+
+## Review a diff
+
+```sh
+hunk
+hunk -r @-
+hunk --patch changes.diff
+git diff --cached | hunk --patch - > review.md
+```
+
+In a jj workspace, hunk runs `jj diff --git -r @` by default. In a Git
+repository, hunk compares the working tree to HEAD. Git excludes untracked
+files. Use `-r` to choose another revision.
+
+The UI opens before the diff command finishes. Hunk shows complete lines as
+they arrive. The first hunk appears when the source provides it.
+
+## Review a pull request
+
+```sh
+hunk pr
+hunk pr 42
+hunk pr 42 -R owner/repo
+```
+
+Hunk prefers the GitHub remote named `origin`. Without a PR number, hunk
+lists open PRs that request your review or that you authored. The picker
+searches the inferred repository or all repositories if it finds no GitHub
+remote. It requests up to 100 results per group.
+
+Hunk checks `GH_TOKEN`, `GITHUB_TOKEN`, the GitHub CLI configuration, and
+the system keyring. It does not run `gh`. Hunk streams the full diff from
+GitHub while a separate request fetches PR details. Press `i` to see them.
+
+## Keys
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, `d` / `u` | Move by a line or half a page. |
+| `h`, `Tab` | Focus the tree or switch panes. |
+| `h` / `l`, `Enter` | Fold a directory, expand it, or open a file. |
+| `[` / `]` | Open the previous or next hunk at the top. |
+| `<` / `>`, `0` | Scroll horizontally or reset the scroll position. |
+| `v` | Toggle review for the selected file in the tree or the current hunk in the diff. |
+| `f` | Filter paths by substring or glob, such as `*.rs` or `src/**/*.rs`. |
+| `s`, `n` / `N` | Search the filtered diff and move between matches. |
+| `V` | Start or cancel a range on the same side of a hunk. |
+| `c` | Write or edit a comment below the selected line or range. |
+| `x` | Delete the comment. |
+| `Shift+Enter` | Insert a newline in a comment. If your terminal sends plain Enter instead, use `Ctrl+N`. |
+| `Ctrl+U` | Clear the input. |
+| `Enter`, `Ctrl+C` / `Esc` | Save or cancel the current input. |
+| `?` | Show all keys. |
+| `q`, `Q` then `y` | Print comments and quit, or confirm that you want to discard them. |
+
+Comments stay in memory until you quit. Hunk uses old line numbers for
+deletions and new line numbers for additions and context.
+
+```markdown
+## src/lib.rs:8-9 (-)
+Why did we remove this check?
+
+## src/lib.rs:12 (+)
+Handle the empty input here.
+```
+
+## Verify
+
+```sh
+cargo test --release
+cargo bench --bench parse
+cargo build --release
+python3 tests/terminal.py
+```
+
+The benchmark measures parsing, not the time that Git, jj, or GitHub takes
+to produce a diff. The terminal test checks streaming, resizing, comment
+editing, cancellation, and stdout. On Linux, it also checks idle CPU use.

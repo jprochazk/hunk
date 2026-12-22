@@ -1,0 +1,118 @@
+"""Run with python3 tests/terminal.py after cargo build --release."""
+
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import termios
+import time
+
+
+BINARY = Path(__file__).resolve().parents[1] / "target/release/hunk"
+
+
+def resize(master, columns, rows):
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+
+class Terminal:
+    def __init__(self, *args, cwd=None, piped=False):
+        self.out, write_fd = os.pipe()
+        read_fd, self.pipe = os.pipe() if piped else (None, None)
+        self.start = time.monotonic()
+        self.pid, self.master = pty.fork()
+        if self.pid == 0:
+            resize(0, 100, 25)
+            os.dup2(write_fd, 1)
+            if piped:
+                os.dup2(read_fd, 0)
+            if cwd:
+                os.chdir(cwd)
+            os.execv(BINARY, [str(BINARY), *args])
+        if piped:
+            os.close(read_fd)
+        os.close(write_fd)
+
+    def send(self, keys):
+        os.write(self.master, keys)
+
+    def read(self, until, timeout=3):
+        data = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not select.select([self.master], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+            if until and until in data:
+                break
+        return bytes(data)
+
+    def expect(self, value):
+        data = self.read(value)
+        assert value in data, data[-1200:]
+
+    def quit(self):
+        self.send(b"q")
+        self.read(None, 1)
+        deadline = time.monotonic() + 1
+        while True:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() >= deadline:
+                os.kill(self.pid, signal.SIGKILL)
+                os.waitpid(self.pid, 0)
+                raise AssertionError("The reviewer did not exit.")
+            time.sleep(0.005)
+        assert status == 0, status
+        return os.read(self.out, 65536)
+
+
+def ticks(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().split()
+    return int(fields[13]) + int(fields[14])
+
+
+def main():
+    terminal = Terminal("--patch", "-", piped=True)
+    os.write(terminal.pipe, b"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -8,2 +8,2 @@\n-oldfirst\n")
+    terminal.expect(b"oldfirst")
+    print("First diff paint (ms):", (time.monotonic() - terminal.start)*1000)
+    os.write(terminal.pipe, b"-oldsecond\n+newfirst\n+newsecond\n@@ -45 +45 @@\n-other\n+replacement\n")
+    for number in range(100):
+        name = f"lib/change{number}.py".encode()
+        os.write(terminal.pipe, b"--- a/"+name+b"\n+++ b/"+name+b"\n@@ -0,0 +1,100 @@\n"+100*b"+added\n")
+    os.close(terminal.pipe)
+    terminal.expect(b"newsecond")
+    terminal.read(None, 0.1)
+    if Path("/proc/self/stat").exists():
+        before = ticks(terminal.pid)
+        assert not terminal.read(None, 1), "The idle terminal redrew."
+        assert ticks(terminal.pid) == before, "The idle process used CPU."
+    start = time.monotonic()
+    terminal.send(b"Vjcfirst note\r")
+    terminal.expect(b"first note")
+    print("Range comment paint (ms):", (time.monotonic()-start)*1000)
+    terminal.send(b"c edited\x1b[13;2ucontinued\rc ignore\x03\x03")
+    terminal.expect(b"edited")
+    resize(terminal.master, 145, 41)
+    terminal.expect(b"oldfirst")
+    terminal.send(b"f*.rs\r\tv]")
+    terminal.expect(b"replacement")
+    terminal.send(b"jcsecond note\rQn")
+    output = terminal.quit()
+    assert output == b"## src/main.rs:8-9 (-)\nfirst note edited\ncontinued\n\n## src/main.rs:45 (+)\nsecond note\n", output
+    print("The PTY checks passed.")
+
+
+if __name__ == "__main__":
+    main()
