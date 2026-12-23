@@ -37,6 +37,11 @@ use source::{Args, Mode};
 enum Message {
     Input(io::Result<Event>),
     Data(Bytes),
+    Untracked {
+        path: String,
+        mode: u32,
+        content: Option<Vec<u8>>,
+    },
     Pulls(Vec<Pull>),
     Info(Result<String>),
     Done(Result<()>),
@@ -114,6 +119,14 @@ fn run(args: Args, app: &mut App) -> Result<()> {
                     }
                 },
                 Message::Data(data) => app.feed(&data),
+                Message::Untracked {
+                    path,
+                    mode,
+                    content,
+                } => {
+                    app.patch.add_untracked(&path, mode, content.as_deref());
+                    app.tree.dirty = true;
+                }
                 Message::Pulls(pulls) => {
                     app.pulls = Some(pulls);
                     app.loading = false;

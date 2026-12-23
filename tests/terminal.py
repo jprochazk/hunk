@@ -7,6 +7,8 @@ import pty
 import select
 import signal
 import struct
+import subprocess
+import tempfile
 import termios
 import time
 
@@ -82,7 +84,38 @@ def ticks(pid):
     return int(fields[13]) + int(fields[14])
 
 
+def check_git():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        subprocess.run(["git", "init", "-q", root], check=True)
+        (root / ".gitignore").write_text("*.tmp\n")
+        (root / "ignored.tmp").write_text("private\n")
+        (root / ".git/info/exclude").write_text("excluded.txt\n")
+        (root / "excluded.txt").write_text("excluded\n")
+        (root / "docs").mkdir()
+        (root / "docs/new file.md").write_text("first\nsecond\n")
+        (root / "link").symlink_to("ignored.tmp")
+        terminal = Terminal(cwd=root / "docs")
+        tree = terminal.read(b"link")
+        assert b"file.md" in tree and b"link" in tree
+        assert b"ignored.tmp" not in tree and b"excluded.txt" not in tree
+        terminal.send(b"ssecond\rcnote\r")
+        assert terminal.quit() == b"## docs/new file.md:2 (+)\nnote\n"
+        assert not (root / ".git/index").exists()
+
+        subprocess.run(["git", "add", ".gitignore"], cwd=root, check=True)
+        index = (root / ".git/index").read_bytes()
+        terminal = Terminal("-r", "@", cwd=root)
+        terminal.expect(b"link")
+        terminal.send(b"sprivate\r")
+        terminal.expect(b"match")
+        terminal.send(b"signored.tmp\rcsymlink\r")
+        assert terminal.quit() == b"## link:1 (+)\nsymlink\n"
+        assert (root / ".git/index").read_bytes() == index
+
+
 def main():
+    check_git()
     terminal = Terminal("--patch", "-", piped=True)
     os.write(terminal.pipe, b"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -8,2 +8,2 @@\n-oldfirst\n")
     terminal.expect(b"oldfirst")

@@ -59,6 +59,39 @@ impl Patch {
         }
     }
 
+    pub fn add_untracked(&mut self, name: &str, mode: u32, content: Option<&[u8]>) {
+        self.finish();
+        self.file(display_path(name));
+        let file = self.files.last_mut().unwrap();
+        file.details.push(format!("new file mode {mode:o}"));
+        let Some(content) = content else {
+            file.details.push("Binary file".into());
+            return;
+        };
+        if content.is_empty() {
+            return;
+        }
+
+        let mut start = self.bytes.len();
+        self.bytes.extend_from_slice(content);
+        self.pending = self.bytes.len();
+        let mut rows = Vec::new();
+        for line in content.split_inclusive(|byte| *byte == b'\n') {
+            let text = line.strip_suffix(b"\n").unwrap_or(line);
+            let text = text.strip_suffix(b"\r").unwrap_or(text);
+            rows.push(Row {
+                old: 0,
+                new: rows.len() as u32 + 1,
+                text: start..start + text.len(),
+            });
+            start += line.len();
+        }
+        file.hunks.push(Hunk {
+            header: format!("@@ -0,0 +1,{} @@", rows.len()),
+            rows,
+        });
+    }
+
     fn file(&mut self, path: String) {
         self.files.push(File {
             path,
@@ -199,6 +232,10 @@ fn path(raw: &str, prefixed: bool) -> String {
     } else {
         name
     };
+    display_path(name)
+}
+
+fn display_path(name: &str) -> String {
     let mut result = String::with_capacity(name.len());
     for ch in name.chars() {
         if ch.is_control() {
@@ -232,6 +269,27 @@ mod tests {
             assert_eq!(patch.text(&hunks[1].rows[0]), "🦀");
             assert_eq!(patch.text(&hunks[1].rows[1]), "ok");
         }
+    }
+
+    #[test]
+    fn untracked_files_are_additions_with_literal_paths() {
+        let mut patch = Patch::default();
+        patch.feed(b"--- a/old\n+++ b/old\n@@ -1 +1 @@\n-old\n+new\n");
+        patch.add_untracked("a/name\twith a tab", 0o100755, Some(b"first\r\n\nlast"));
+        patch.add_untracked("empty", 0o100644, Some(b""));
+        patch.add_untracked("binary", 0o100644, None);
+        patch.finish();
+        assert_eq!(patch.files[1].path, "a/name\\twith a tab");
+        assert_eq!(patch.files[1].details[0], "new file mode 100755");
+        let rows = &patch.files[1].hunks[0].rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(patch.text(&rows[0]), "first");
+        assert_eq!(patch.text(&rows[1]), "");
+        assert_eq!(patch.text(&rows[2]), "last");
+        assert_eq!(rows[2].location(), ('+', 3));
+        assert!(patch.files[2].hunks.is_empty());
+        assert!(patch.files[3].hunks.is_empty());
+        assert_eq!(patch.files[3].details[1], "Binary file");
     }
 
     #[test]

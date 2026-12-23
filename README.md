@@ -67,8 +67,10 @@ git diff --cached | hunk --patch - > review.md
 ```
 
 In a jj workspace, hunk runs `jj diff --git -r @` by default. In a Git
-repository, hunk compares the working tree to HEAD. Git excludes untracked
-files. Use `-r` to choose another revision.
+repository, hunk compares the working tree to HEAD and includes untracked
+files unless Git ignores them. Hunk leaves the Git index unchanged.
+Use `-r` to choose another revision. A range such as `-r main..HEAD`
+shows only committed changes.
 
 The UI opens before the diff command finishes. Hunk shows complete lines as
 they arrive. The first hunk appears when the source provides it.
