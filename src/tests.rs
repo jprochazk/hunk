@@ -293,6 +293,226 @@ fn inline_comments_and_drafts_are_scoped_to_their_hunks() {
     );
 }
 
+const CHANGE: &str = "--- a/demo.rs\n+++ b/demo.rs\n@@ -5,2 +5,2 @@\n before\n-old\n+new\n@@ -22 +22 @@\n-original\n+replacement\n";
+
+fn with_history(dir: &tempfile::TempDir, fresh: bool, patch: &str) -> App {
+    let (events, _) = tokio::sync::mpsc::channel(4);
+    let mut app = App::default();
+    app.reviews.history = Some(
+        crate::history::History::open(
+            dir.path().to_owned(),
+            crate::history::scope(&[b"test"]),
+            fresh,
+            events,
+        )
+        .unwrap(),
+    );
+    app.feed(patch.as_bytes());
+    app.patch.finish();
+    app.reviews.sync(&app.patch, true);
+    app
+}
+
+#[test]
+fn reviews_follow_changes_not_line_numbers_and_never_store_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = with_history(&dir, false, CHANGE);
+    press(&mut first, "jjcprivate comment\nr");
+    assert!(!first.folded());
+    assert_eq!(first.position.line, 2);
+    assert_eq!(first.reviews.count(0, 2), 1);
+    drop(first);
+
+    let shifted = CHANGE.replace("-5,2 +5,2", "-13,2 +15,2");
+    let mut app = with_history(&dir, false, &shifted);
+    assert!(app.folded());
+    assert!(app.comments.is_empty());
+    let rows = screen(&mut app, 98, 13);
+    assert!(rows[1].contains('▸'));
+    assert!(rows[1].contains("1/2"));
+    assert!(!rows.join("").contains("before"));
+    assert!(rows.join("").contains("replacement"));
+    press(&mut app, "j");
+    assert_eq!(app.position.hunk, 1);
+    press(&mut app, "k");
+    assert_eq!(app.position.line, 0);
+    assert!(app.folded());
+    press(&mut app, "snew\n");
+    assert!(!app.folded());
+    assert!(app.reviews.marked(0, 0));
+    assert_eq!(app.position.line, 2);
+    press(&mut app, "\x1b ");
+    assert!(app.folded());
+    press(&mut app, " ");
+    assert!(!app.folded());
+    drop(app);
+    assert!(!with_history(&dir, true, CHANGE).folded());
+    assert!(with_history(&dir, false, CHANGE).folded());
+    for variant in [
+        CHANGE.replace("before", "elsewhere"),
+        CHANGE.replace("+new", "+new "),
+        CHANGE.replace("-old", "-older"),
+        CHANGE.replace("demo.rs", "different.rs"),
+        CHANGE.replace("-old\n+new", "+old\n-new"),
+        CHANGE.replace("+new\n", "+new\n\\ No newline at end of file\n"),
+        format!("{CHANGE}@@ -43,2 +43,2 @@\n before\n-old\n+new\n"),
+    ] {
+        let app = with_history(&dir, false, &variant);
+        assert_eq!(
+            app.reviews.count(0, app.patch.files[0].hunks.len()),
+            0,
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+fn whole_file_review_restores_all_five_hunks_including_identical_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let patch = "--- a/native.rs\n+++ b/native.rs\n\
+        @@ -462 +462 @@\n-old\n+new\n\
+        @@ -472 +472 @@\n-old\n+new\n\
+        @@ -487 +487 @@\n-third\n+three\n\
+        @@ -638 +638 @@\n-fourth\n+four\n\
+        @@ -676 +676 @@\n-fifth\n+five\n";
+
+    let mut app = with_history(&dir, false, patch);
+    press(&mut app, "]]r]r]r");
+    drop(app);
+    let mut app = with_history(&dir, false, patch);
+    assert_eq!(app.reviews.count(0, 5), 3);
+    press(&mut app, "hv");
+    assert_eq!(app.reviews.count(0, 5), 5);
+    drop(app);
+
+    let mut app = with_history(&dir, false, patch);
+    assert!(app.file_reviewed(0));
+    assert!((0..5).all(|index| app.reviews.folded(0, index)));
+    press(&mut app, "]r");
+    drop(app);
+
+    let shifted = patch.replace("+462", "+470").replace("+472", "+480");
+    let mut app = with_history(&dir, false, &shifted);
+    assert_eq!(app.reviews.count(0, 5), 4);
+    assert!(app.folded());
+    assert!(!app.reviews.folded(0, 1));
+    press(&mut app, "v");
+    drop(app);
+    assert!(with_history(&dir, false, patch).file_reviewed(0));
+}
+
+#[test]
+fn changed_duplicate_counts_do_not_transfer_marks_to_ambiguous_occurrences() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = format!("{CHANGE}@@ -40,2 +40,2 @@\n before\n-old\n+new\n");
+    let mut app = with_history(&dir, false, &pair);
+    press(&mut app, "r");
+    drop(app);
+    assert!(with_history(&dir, false, &pair).folded());
+    assert!(!with_history(&dir, false, CHANGE).folded());
+    let triple = format!("{pair}@@ -60,2 +60,2 @@\n before\n-old\n+new\n");
+    assert_eq!(with_history(&dir, false, &triple).reviews.count(0, 4), 0);
+}
+
+#[test]
+fn whole_file_marks_restore_partially_after_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_history(&dir, false, CHANGE);
+    press(&mut app, "v");
+    assert!(app.file_reviewed(0));
+    assert!(!app.folded());
+    drop(app);
+    let mut app = with_history(&dir, false, &CHANGE.replace("replacement", "edited"));
+    assert!(!app.file_reviewed(0));
+    assert!(app.folded());
+    assert!(!app.reviews.folded(0, 1));
+    press(&mut app, "]r");
+    assert!(app.file_reviewed(0));
+    assert!(!app.folded());
+    press(&mut app, "[r");
+    assert!(!app.file_reviewed(0));
+    drop(app);
+    let app = with_history(&dir, false, CHANGE);
+    assert!(!app.folded());
+    assert!(app.reviews.folded(0, 1));
+}
+
+#[test]
+fn concurrent_snapshots_keep_unrelated_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = with_history(&dir, false, CHANGE);
+    let mut second = with_history(&dir, false, CHANGE);
+    press(&mut first, "r");
+    press(&mut second, "]r");
+    drop(first);
+    drop(second);
+    let mut app = with_history(&dir, false, CHANGE);
+    assert!(app.file_reviewed(0));
+    assert!(app.folded());
+    press(&mut app, "j");
+    assert!(app.folded());
+    assert_eq!(app.position.hunk, 1);
+    assert!(screen(&mut app, 80, 6)[2].contains("22"));
+    press(&mut app, "v");
+    drop(app);
+    assert!(!with_history(&dir, false, CHANGE).file_reviewed(0));
+}
+
+#[test]
+fn file_marks_do_not_overwrite_unrelated_changes_from_a_stale_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = with_history(&dir, false, CHANGE);
+    press(&mut initial, "r");
+    drop(initial);
+    let mut earlier = with_history(&dir, false, CHANGE);
+    let mut later = with_history(&dir, false, CHANGE);
+    press(&mut earlier, "r");
+    drop(earlier);
+    press(&mut later, "v");
+    drop(later);
+    let result = with_history(&dir, false, CHANGE);
+    assert!(!result.folded());
+    assert!(result.reviews.folded(0, 1));
+}
+
+#[test]
+fn code_color_is_neutral_and_search_leaves_other_tokens_alone() {
+    let mut app = App::default();
+    app.feed(b"--- a/demo.rs\n+++ b/demo.rs\n@@ -5 +5 @@\n-old(thing)\n+new(thing)\n");
+    let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(15, 2)].fg, buffer[(15, 3)].fg);
+    assert_ne!(buffer[(13, 2)].fg, buffer[(13, 3)].fg);
+    assert_ne!(buffer[(18, 3)].fg, buffer[(15, 3)].fg);
+    let bracket = buffer[(18, 3)].fg;
+    app.search = "thing".into();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(18, 3)].fg, bracket);
+    assert_eq!(buffer[(24, 3)].fg, bracket);
+    assert_eq!(buffer[(19, 3)].bg, ratatui::style::Color::Yellow);
+    press(&mut app, ">");
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    assert_eq!(terminal.backend().buffer()[(16, 3)].fg, bracket);
+}
+
+#[test]
+fn a_streaming_restore_does_not_close_an_active_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = with_history(&dir, false, CHANGE);
+    press(&mut first, "v");
+    drop(first);
+    let mut app = with_history(&dir, false, "");
+    app.loading = true;
+    app.feed(CHANGE.as_bytes());
+    press(&mut app, "cmy draft");
+    app.reviews.sync(&app.patch, true);
+    assert!(!app.folded());
+    assert!(app.reviews.folded(0, 1));
+    assert!(screen(&mut app, 90, 12).join("").contains("my draft"));
+}
+
 #[test]
 fn empty_and_small_terminals_allow_cancel() {
     let mut app = App::default();

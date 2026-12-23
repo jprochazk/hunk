@@ -22,6 +22,7 @@ pub struct File {
 pub struct Hunk {
     pub header: String,
     pub rows: Vec<Row>,
+    pub complete: bool,
 }
 
 pub struct Row {
@@ -42,7 +43,13 @@ impl Row {
 
 impl Patch {
     pub fn text(&self, row: &Row) -> Cow<'_, str> {
-        String::from_utf8_lossy(&self.bytes[row.text.clone()])
+        let raw = self.raw(row);
+        let text = raw.strip_suffix(b"\n").unwrap_or(raw);
+        String::from_utf8_lossy(text.strip_suffix(b"\r").unwrap_or(text))
+    }
+
+    pub fn raw(&self, row: &Row) -> &[u8] {
+        &self.bytes[row.text.clone()]
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -77,17 +84,16 @@ impl Patch {
         self.pending = self.bytes.len();
         let mut rows = Vec::new();
         for line in content.split_inclusive(|byte| *byte == b'\n') {
-            let text = line.strip_suffix(b"\n").unwrap_or(line);
-            let text = text.strip_suffix(b"\r").unwrap_or(text);
             rows.push(Row {
                 old: 0,
                 new: rows.len() as u32 + 1,
-                text: start..start + text.len(),
+                text: start..start + line.len(),
             });
             start += line.len();
         }
         file.hunks.push(Hunk {
             header: format!("@@ -0,0 +1,{} @@", rows.len()),
+            complete: true,
             rows,
         });
     }
@@ -115,14 +121,27 @@ impl Patch {
                 hunk.rows.push(Row {
                     old: if removed { self.old } else { 0 },
                     new: if added { self.new } else { 0 },
-                    text: start + 1..start + raw.len(),
+                    text: start + 1..self.pending.min(self.bytes.len()),
                 });
                 self.old = self.old.saturating_add(removed as u32);
                 self.new = self.new.saturating_add(added as u32);
                 self.remaining.0 -= removed as u32;
                 self.remaining.1 -= added as u32;
+                hunk.complete = self.remaining == (0, 0);
                 return;
             }
+        }
+        if raw.starts_with(b"\\ No newline at end of file") {
+            if let Some(row) = self
+                .files
+                .last_mut()
+                .and_then(|file| file.hunks.last_mut())
+                .and_then(|hunk| hunk.rows.last_mut())
+                && self.bytes[row.text.clone()].ends_with(b"\n")
+            {
+                row.text.end -= 1;
+            }
+            return;
         }
         let line = String::from_utf8_lossy(raw);
         if let Some(paths) = line.strip_prefix("diff --git ") {
@@ -153,6 +172,7 @@ impl Patch {
                 self.remaining = (old.1, new.1);
                 file.hunks.push(Hunk {
                     header: line.into_owned(),
+                    complete: false,
                     rows: Vec::with_capacity(old.1.max(new.1).min(8192) as usize),
                 });
             } else if [

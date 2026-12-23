@@ -11,21 +11,19 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use tokio::sync::mpsc::Sender;
 
-use crate::{Message, github};
+use crate::{Message, github, history};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about,
-    subcommand_negates_reqs = true,
-    args_conflicts_with_subcommands = true
-)]
+#[command(version, about)]
 pub struct Args {
     #[command(subcommand)]
     pub mode: Option<Mode>,
+    /// Ignore saved marks for this review without deleting them.
+    #[arg(long, global = true)]
+    pub fresh: bool,
     /// Review this jj revision or compare the worktree to this Git revision.
     #[arg(short, long, conflicts_with = "patch")]
     revision: Option<String>,
@@ -35,9 +33,23 @@ pub struct Args {
 }
 
 impl Args {
-    pub fn pr(mode: Mode) -> Self {
+    pub fn cli() -> Self {
+        let args = Self::parse();
+        if args.mode.is_some() && (args.revision.is_some() || args.patch.is_some()) {
+            Self::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "pr cannot be combined with --revision or --patch",
+                )
+                .exit();
+        }
+        args
+    }
+
+    pub fn pr(mode: Mode, fresh: bool) -> Self {
         Self {
             mode: Some(mode),
+            fresh,
             revision: None,
             patch: None,
         }
@@ -59,8 +71,8 @@ pub fn start(args: Args, sender: Sender<Message>) {
     thread::spawn(move || {
         let local_diff = args.mode.is_none();
         let result = match args.mode {
-            Some(Mode::Pr { number, repo }) => github::run(number, repo, &sender),
-            None => local(args.revision, args.patch, &sender),
+            Some(Mode::Pr { number, repo }) => github::run(number, repo, args.fresh, &sender),
+            None => local(args.revision, args.patch, args.fresh, &sender),
         };
         if local_diff || result.is_err() {
             let _ = sender.blocking_send(Message::Done(result));
@@ -79,17 +91,31 @@ fn stream(mut reader: impl Read, sender: &Sender<Message>) -> Result<()> {
     }
 }
 
-fn local(revision: Option<String>, patch: Option<PathBuf>, sender: &Sender<Message>) -> Result<()> {
+fn local(
+    revision: Option<String>,
+    patch: Option<PathBuf>,
+    fresh: bool,
+    sender: &Sender<Message>,
+) -> Result<()> {
+    let cwd = env::current_dir()?;
     if let Some(path) = patch {
         if path.as_os_str() == "-" {
+            history::start(
+                Ok(history::scope(&[b"stdin", cwd.as_os_str().as_bytes()])),
+                fresh,
+                sender,
+            );
             return stream(io::stdin().lock(), sender);
         }
-        return stream(
-            fs::File::open(&path).with_context(|| path.display().to_string())?,
+        let reader = fs::File::open(&path).with_context(|| path.display().to_string())?;
+        let path = path.canonicalize().unwrap_or_else(|_| cwd.join(&path));
+        history::start(
+            Ok(history::scope(&[b"patch", path.as_os_str().as_bytes()])),
+            fresh,
             sender,
         );
+        return stream(reader, sender);
     }
-    let cwd = env::current_dir()?;
     let root = cwd
         .ancestors()
         .find(|dir| dir.join(".jj").is_dir() || dir.join(".git").exists())
@@ -99,7 +125,9 @@ fn local(revision: Option<String>, patch: Option<PathBuf>, sender: &Sender<Messa
         !revision.starts_with('-'),
         "Expected a revision, not an option"
     );
-    if root.join(".jj").is_dir() {
+    let jj = root.join(".jj").is_dir();
+    history::start(local_scope(root, jj, revision), fresh, sender);
+    if jj {
         return run_diff(
             Command::new("jj").args([
                 "diff",
@@ -115,6 +143,42 @@ fn local(revision: Option<String>, patch: Option<PathBuf>, sender: &Sender<Messa
     }
 
     git_diff(root, revision, sender)
+}
+
+fn local_scope(root: &Path, jj: bool, revision: &str) -> Result<String> {
+    let root_bytes = root.as_os_str().as_bytes();
+    if jj {
+        let changes = Command::new("jj")
+            .current_dir(root)
+            .args([
+                "log",
+                "--ignore-working-copy",
+                "--no-graph",
+                "--no-pager",
+                "--color",
+                "never",
+                "-r",
+                revision,
+                "-T",
+                r#"change_id ++ "\n""#,
+            ])
+            .output()?;
+        ensure!(
+            changes.status.success() && !changes.stdout.is_empty(),
+            "Cannot resolve jj change IDs"
+        );
+        return Ok(history::scope(&[b"jj", root_bytes, &changes.stdout]));
+    }
+    let base = git(root)
+        .args(["rev-parse", "--revs-only", "--end-of-options", revision])
+        .output()?;
+    ensure!(base.status.success(), "Cannot resolve Git revision");
+    let id = if base.stdout.is_empty() {
+        b"unborn".as_slice()
+    } else {
+        &base.stdout
+    };
+    Ok(history::scope(&[b"git", root_bytes, id]))
 }
 
 fn git(root: &Path) -> Command {

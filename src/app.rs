@@ -1,13 +1,10 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt::Write,
-};
+use std::{collections::BTreeMap, fmt::Write};
 
 use crossterm::event::{Event, KeyCode::*, KeyModifiers as Mods};
 use hunk::{Hunk, Patch};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{github::Pull, tree::Tree};
+use crate::{github::Pull, review::Reviews, syntax::Syntax, tree::Tree};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Position {
@@ -17,19 +14,27 @@ pub struct Position {
 }
 
 impl Position {
-    pub fn offset(mut self, hunks: &[Hunk], mut delta: isize) -> Self {
-        while let Some(hunk) = hunks.get(self.hunk) {
-            let below = hunk.rows.len().saturating_sub(self.line + 1);
+    pub fn offset(mut self, hunks: &[Hunk], reviews: &Reviews, mut delta: isize) -> Self {
+        let length = |index: usize| {
+            if reviews.folded(self.file, index) {
+                1
+            } else {
+                hunks[index].rows.len()
+            }
+        };
+        while self.hunk < hunks.len() {
+            let count = length(self.hunk);
+            let below = count.saturating_sub(self.line + 1);
             if delta < -(self.line as isize) && self.hunk > 0 {
                 delta += self.line as isize + 1;
                 self.hunk -= 1;
-                self.line = hunks[self.hunk].rows.len().saturating_sub(1);
+                self.line = length(self.hunk).saturating_sub(1);
             } else if delta > below as isize && self.hunk + 1 < hunks.len() {
                 delta -= below as isize + 1;
                 self.hunk += 1;
                 self.line = 0;
             } else {
-                self.line = shift(self.line, delta, hunk.rows.len());
+                self.line = shift(self.line, delta, count);
                 break;
             }
         }
@@ -95,13 +100,14 @@ impl Editor {
 #[derive(Default)]
 pub struct App {
     pub patch: Patch,
+    pub syntax: Syntax,
     pub position: Position,
     pub view: View,
     pub tree: Tree,
     pub sidebar: bool,
     pub anchor: Option<usize>,
     pub comments: BTreeMap<Position, Comment>,
-    reviews: HashSet<usize>,
+    pub reviews: Reviews,
     pub editor: Option<Editor>,
     pub search: String,
     pub status: String,
@@ -144,6 +150,7 @@ impl App {
             .filter(|file| file.hunks.is_empty())
             .map(|file| file.path.clone());
         self.patch.feed(bytes);
+        self.reviews.sync(&self.patch, false);
         if count != self.patch.files.len()
             || name.is_some_and(|name| self.patch.files.last().unwrap().path != name)
         {
@@ -160,13 +167,17 @@ impl App {
     }
 
     pub fn file_reviewed(&self, file: usize) -> bool {
-        self.reviews.contains(&file)
+        let total = self.patch.files[file].hunks.len().max(1);
+        self.reviews.count(file, total) == total
     }
 
     fn toggle_file(&mut self, file: usize) {
-        if !self.reviews.remove(&file) {
-            self.reviews.insert(file);
-        }
+        self.reviews
+            .toggle_file(file, self.patch.files[file].hunks.len().max(1));
+    }
+
+    pub fn folded(&self) -> bool {
+        self.reviews.folded(self.position.file, self.position.hunk)
     }
 
     pub fn comment(&self, pos: Position) -> Option<(Position, &Comment)> {
@@ -214,7 +225,7 @@ impl App {
         } else if self.sidebar {
             self.tree.cursor = shift(self.tree.cursor, delta, self.tree.entries.len());
         } else if let Some(file) = self.patch.files.get(self.position.file) {
-            let next = self.position.offset(&file.hunks, delta);
+            let next = self.position.offset(&file.hunks, &self.reviews, delta);
             if next.hunk != self.position.hunk {
                 self.anchor = None;
             }
@@ -293,6 +304,7 @@ impl App {
             }
         }
         if let Some(position) = found.or(wrapped) {
+            self.reviews.fold(position.file, position.hunk, false);
             self.focus(position);
         } else {
             self.status = format!("No match for {}", self.search);
@@ -517,6 +529,19 @@ impl App {
             Char('<') => self.view.left = self.view.left.saturating_sub(8),
             Char('0') => self.view.left = 0,
             Char('v') if !self.patch.files.is_empty() => self.toggle_file(self.position.file),
+            Char('r') if self.current().is_some() => {
+                self.reviews
+                    .toggle_hunk(self.position.file, self.position.hunk);
+            }
+            Char(' ') if self.current().is_some() => {
+                self.reviews
+                    .fold(self.position.file, self.position.hunk, !self.folded());
+                self.position.line = 0;
+                self.anchor = None;
+            }
+            Char('c' | 'V' | 'x') if self.folded() => {
+                self.status = "Press Space to expand this hunk.".into();
+            }
             Char('V') => self.anchor = self.anchor.is_none().then_some(self.position.line),
             Char('c') => self.edit_comment(),
             Char('x') => {
@@ -525,6 +550,11 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if self.loading && !self.sidebar && self.current().is_some() && !self.folded() {
+            // A late restore must not fold the hunk the user just entered.
+            self.reviews
+                .fold(self.position.file, self.position.hunk, false);
         }
         Action::Stay
     }
@@ -544,6 +574,8 @@ f /         Filter paths by substring or glob.
 s           Search the filtered diff.
 Esc         Clear the tree filter or end a search in the diff.
 v           Toggle review for the whole file without moving.
+r           Toggle review for this hunk without folding it.
+Space       Fold or expand this hunk.
 V           Start or cancel a line selection.
 c           Write or edit a comment.
 x           Delete the current comment.

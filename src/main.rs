@@ -1,6 +1,9 @@
 mod app;
 mod github;
+mod history;
+mod review;
 mod source;
+mod syntax;
 mod tree;
 mod ui;
 
@@ -16,7 +19,6 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
-use clap::Parser;
 use crossterm::{
     cursor::Show,
     event::{
@@ -37,6 +39,8 @@ use source::{Args, Mode};
 enum Message {
     Input(io::Result<Event>),
     Data(Bytes),
+    History(history::History),
+    Warning(String),
     Untracked {
         path: String,
         mode: u32,
@@ -82,6 +86,7 @@ fn input(sender: mpsc::Sender<Message>) {
 fn run(args: Args, app: &mut App) -> Result<()> {
     let (sender, mut receiver) = mpsc::channel(64);
     app.loading = true;
+    let fresh = args.fresh;
     app.pr = args.mode.is_some();
     if matches!(args.mode, Some(Mode::Pr { number: None, .. })) {
         app.pulls = Some(vec![]);
@@ -106,7 +111,10 @@ fn run(args: Args, app: &mut App) -> Result<()> {
             match message {
                 Message::Input(event) => match app.handle(event?) {
                     Action::Stay => {}
-                    Action::Quit => return Ok(()),
+                    Action::Quit => {
+                        app.reviews.sync(&app.patch, true);
+                        return Ok(());
+                    }
                     Action::Open(pull) => {
                         *app = App::default();
                         app.pr = true;
@@ -115,9 +123,11 @@ fn run(args: Args, app: &mut App) -> Result<()> {
                             number: Some(pull.number),
                             repo: Some(pull.repo),
                         };
-                        source::start(Args::pr(mode), sender.clone());
+                        source::start(Args::pr(mode, fresh), sender.clone());
                     }
                 },
+                Message::History(history) => app.reviews.history = Some(history),
+                Message::Warning(warning) => app.status = warning,
                 Message::Data(data) => app.feed(&data),
                 Message::Untracked {
                     path,
@@ -125,6 +135,7 @@ fn run(args: Args, app: &mut App) -> Result<()> {
                     content,
                 } => {
                     app.patch.add_untracked(&path, mode, content.as_deref());
+                    app.reviews.sync(&app.patch, true);
                     app.tree.dirty = true;
                 }
                 Message::Pulls(pulls) => {
@@ -141,6 +152,7 @@ fn run(args: Args, app: &mut App) -> Result<()> {
                 }
                 Message::Done(result) => {
                     app.patch.finish();
+                    app.reviews.sync(&app.patch, true);
                     app.loading = false;
                     app.tree.dirty = true;
                     if let Err(error) = result {
@@ -160,7 +172,7 @@ fn run(args: Args, app: &mut App) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut app = App::default();
-    let result = run(Args::parse(), &mut app);
+    let result = run(Args::cli(), &mut app);
     io::stdout().write_all(app.markdown().as_bytes())?;
     result
 }

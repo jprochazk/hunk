@@ -6,7 +6,7 @@ use reqwest::{Client, header};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 
-use crate::Message;
+use crate::{Message, history};
 
 #[derive(Clone, Debug)]
 pub struct Pull {
@@ -142,10 +142,23 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-pub fn run(number: Option<u32>, repo: Option<String>, sender: &Sender<Message>) -> Result<()> {
+pub fn run(
+    number: Option<u32>,
+    repo: Option<String>,
+    fresh: bool,
+    sender: &Sender<Message>,
+) -> Result<()> {
     let repo = repo.or_else(infer);
     if let Some(name) = &repo {
         ensure!(valid(name), "Expected OWNER/REPO");
+    }
+    if let (Some(name), Some(number)) = (&repo, number) {
+        let scope = history::scope(&[
+            b"github",
+            name.to_ascii_lowercase().as_bytes(),
+            &number.to_le_bytes(),
+        ]);
+        history::start(Ok(scope), fresh, sender);
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

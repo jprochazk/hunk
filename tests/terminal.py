@@ -1,6 +1,7 @@
 """Run with python3 tests/terminal.py after cargo build --release."""
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -114,8 +115,45 @@ def check_git():
         assert (root / ".git/index").read_bytes() == index
 
 
-def main():
-    check_git()
+def check_reviews(state):
+    patch = state / "example.diff"
+    data = "--- a/demo.rs\n+++ b/demo.rs\n@@ -5 +5 @@\n-old\n+first\n@@ -40 +40 @@\n-previous\n+second\n"
+    patch.write_text(data)
+    first = Terminal("--patch", str(patch))
+    second = Terminal("--patch", str(patch))
+    for terminal in (first, second):
+        terminal.expect(b"second")
+    first.send(b"r")
+    second.send(b"]r")
+    first.expect("✓".encode())
+    second.expect("✓".encode())
+    deadline = time.monotonic() + 3
+    while True:
+        files = list((state / "hunk").glob("*.json"))
+        if files and len(json.loads(files[0].read_text())["reviewed"]) == 2:
+            break
+        assert time.monotonic() < deadline, "Both marks should be on disk before either process exits."
+        time.sleep(0.01)
+    assert first.quit() == b""
+    assert second.quit() == b""
+
+    patch.write_text(data.replace("-5 +5", "-8 +8").replace("second", "edited"))
+    fresh = Terminal("--fresh", "--patch", str(patch))
+    fresh.expect(b"first")
+    assert fresh.quit() == b""
+    restored = Terminal("--patch", str(patch))
+    screen = restored.read(b"edited") + restored.read(None, 0.05)
+    assert b"edited" in screen and "▸".encode() in screen
+    restored.send(b" ")
+    restored.expect(b"first")
+    restored.send(b"jcprivate\r")
+    assert restored.quit() == b"## demo.rs:8 (+)\nprivate\n"
+    record = json.loads(files[0].read_text())
+    assert set(record) == {"version", "reviewed"}
+    assert all(len(key) == 64 and isinstance(value, int) for key, value in record["reviewed"].items())
+
+
+def check_stream():
     terminal = Terminal("--patch", "-", piped=True)
     os.write(terminal.pipe, b"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -8,2 +8,2 @@\n-oldfirst\n")
     terminal.expect(b"oldfirst")
@@ -133,10 +171,10 @@ def main():
         assert ticks(terminal.pid) == before, "The idle process used CPU."
     start = time.monotonic()
     terminal.send(b"Vjcfirst note\r")
-    terminal.expect(b"first note")
+    terminal.expect(b"note")
     print("Range comment paint (ms):", (time.monotonic()-start)*1000)
     terminal.send(b"c edited\x1b[13;2ucontinued\rc ignore\x03\x03")
-    terminal.expect(b"edited")
+    terminal.expect(b"continued")
     resize(terminal.master, 145, 41)
     terminal.expect(b"oldfirst")
     terminal.send(b"f*.rs\r\tv]")
@@ -145,6 +183,14 @@ def main():
     output = terminal.quit()
     assert output == b"## src/main.rs:8-9 (-)\nfirst note edited\ncontinued\n\n## src/main.rs:45 (+)\nsecond note\n", output
     print("The PTY checks passed.")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as state:
+        os.environ["XDG_STATE_HOME"] = state
+        check_reviews(Path(state))
+        check_git()
+        check_stream()
 
 
 if __name__ == "__main__":

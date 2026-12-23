@@ -76,6 +76,34 @@ The diff pane shows all hunks in the selected file. You can scroll across
 hunk boundaries or jump directly to a hunk. The UI shows complete lines as
 they arrive, without waiting for the whole diff.
 
+## Resume a review
+
+Press `v` to mark a whole file or `r` to mark just the current hunk.
+Neither key folds the hunk or moves the cursor. Press Space to fold or
+expand a hunk without changing its review status.
+
+When you reopen a review, hunk folds unchanged hunks that you marked.
+The tree shows how many hunks you reviewed in each file. A search expands
+the hunk that contains the match. Use `hunk --fresh` to start with every
+hunk open and unmarked. This ignores earlier marks without deleting them.
+Any new marks still save.
+
+Hunk compares the path, file metadata, diff sides, and exact lines,
+including context. Line numbers can change. Hunk distinguishes identical
+changes in a file by their order. If the number of copies changes, hunk
+leaves those copies open rather than guessing which ones you reviewed.
+Binary files without a content diff keep their marks only until you quit.
+
+Hunk keeps separate histories for each Git worktree and comparison base,
+jj workspace and change ID, or GitHub repository and PR number. A patch
+file uses its absolute path. Piped input uses the working directory.
+
+Hunk stores fingerprints and timestamps in `$XDG_STATE_HOME/hunk`
+(default: `~/.local/state/hunk`). It never saves source text or comments.
+Concurrent sessions merge their changes without changing each other's
+views. If two sessions change the same mark, the last write wins.
+Daily cleanup removes marks unseen for 90 days and deletes empty histories.
+
 ## Review a pull request
 
 ```sh
@@ -128,6 +156,8 @@ arguments to hunk.
 | `n` / `N` | Open the next or previous file in the diff pane. During a search, move between matches instead. |
 | `<` / `>`, `0` | Scroll horizontally or reset the scroll position. |
 | `v` | Toggle review for the whole file without moving the cursor. |
+| `r` | Toggle review for the current hunk. |
+| Space | Fold or expand the current hunk. |
 | `f` | Filter paths by substring or glob, such as `*.rs` or `src/**/*.rs`. |
 | `s` | Search the filtered diff. |
 | `Esc` | Clear the filter in the tree or end the search in the diff pane. |

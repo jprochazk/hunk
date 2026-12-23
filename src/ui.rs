@@ -12,10 +12,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Editor, Position, Prompt};
 
-const ACCENT: Color = Color::Rgb(115, 210, 218);
-const DIM: Color = Color::Rgb(143, 156, 176);
+pub(crate) const ACCENT: Color = Color::Rgb(115, 210, 218);
+pub(crate) const DIM: Color = Color::Rgb(143, 156, 176);
 const BAR: Color = Color::Rgb(41, 49, 65);
 const SELECT: Color = Color::Rgb(52, 69, 89);
+const CODE: Color = Color::Rgb(225, 229, 234);
 const GREEN: Color = Color::Rgb(140, 226, 164);
 const RED: Color = Color::Rgb(255, 150, 152);
 
@@ -66,9 +67,17 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     for (offset, entry) in tree.entries.iter().skip(tree.top).take(height).enumerate() {
         let active = entry.file == Some(app.position.file);
         let selected = tree.cursor == tree.top + offset && app.sidebar;
+        let mut count = String::new();
         let (icon, color) = if let Some(file) = entry.file {
-            if app.file_reviewed(file) {
+            let total = app.patch.files[file].hunks.len().max(1);
+            let marked = app.reviews.count(file, total);
+            if total > 1 {
+                count = format!(" {marked}/{total}");
+            }
+            if marked == total {
                 ("✓ ", GREEN)
+            } else if marked != 0 {
+                ("◐ ", Color::Yellow)
             } else if active {
                 ("  ", ACCENT)
             } else {
@@ -86,7 +95,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
             .next()
             .unwrap_or_default();
         let indent = (2 * entry.depth).min(area.width.saturating_sub(9) as usize);
-        let space = (area.width as usize).saturating_sub(indent + 4);
+        let space = (area.width as usize).saturating_sub(indent + 4 + count.len());
         let mut tail = name;
         if name.width() > space {
             let mut used = 1;
@@ -101,7 +110,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         let ellipsis = if name == tail { "" } else { "…" };
         let focus = if active { "›" } else { " " };
-        let label = format!("{focus}{}{icon}{ellipsis}{tail}", " ".repeat(indent));
+        let label = format!("{focus}{}{icon}{ellipsis}{tail}{count}", " ".repeat(indent));
         let line = Paragraph::new(label).fg(color);
         frame.render_widget(
             if selected {
@@ -141,97 +150,6 @@ fn visible(text: &str, left: usize, width: usize) -> Cow<'_, str> {
         column += count;
     }
     Cow::Owned(output)
-}
-
-fn highlight<'text>(text: &'text str, search: &str) -> Vec<Span<'text>> {
-    if !search.is_empty() && text.contains(search) {
-        let mut spans = Vec::new();
-        let mut start = 0;
-        for (index, hit) in text.match_indices(search) {
-            spans.push(Span::raw(&text[start..index]));
-            spans.push(hit.black().on_yellow());
-            start = index + hit.len();
-        }
-        spans.push(Span::raw(&text[start..]));
-        return spans;
-    }
-    if ["//", "# ", "-- "]
-        .iter()
-        .any(|prefix| text.trim_start().starts_with(prefix))
-    {
-        return vec![text.italic().fg(DIM)];
-    }
-    let mut spans = Vec::new();
-    let mut start = 0;
-    let mut index = 0;
-    let bytes = text.as_bytes();
-    while index < bytes.len() {
-        let first = index;
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                let quote = bytes[index];
-                index += 1;
-                while index < bytes.len() && bytes[index] != quote {
-                    if bytes[index] == b'\\' {
-                        index += 1;
-                    }
-                    index += 1;
-                }
-                if index >= bytes.len() {
-                    break;
-                }
-                index += 1;
-                spans.push(Span::raw(&text[start..first]));
-                spans.push(text[first..index].fg(Color::LightYellow));
-                start = index;
-            }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                index += 1;
-                while index < bytes.len()
-                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
-                {
-                    index += 1;
-                }
-                if matches!(
-                    &text[first..index],
-                    "let"
-                        | "const"
-                        | "fn"
-                        | "pub"
-                        | "mut"
-                        | "return"
-                        | "match"
-                        | "for"
-                        | "if"
-                        | "else"
-                        | "use"
-                        | "async"
-                        | "await"
-                        | "function"
-                        | "def"
-                        | "class"
-                        | "import"
-                        | "from"
-                        | "struct"
-                        | "impl"
-                        | "enum"
-                        | "type"
-                        | "export"
-                        | "var"
-                        | "func"
-                        | "true"
-                        | "false"
-                ) {
-                    spans.push(Span::raw(&text[start..first]));
-                    spans.push(text[first..index].bold().fg(ACCENT));
-                    start = index;
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    spans.push(Span::raw(&text[start..]));
-    spans
 }
 
 const NOTE_LABEL: &str = "  │ comment    ";
@@ -333,12 +251,18 @@ fn inline(app: &App, pos: Position, width: u16) -> Option<Inline> {
 
 fn diff_top(app: &App, hunks: &[hunk::Hunk], width: u16) -> Position {
     let mut top = draft(app).map_or(app.position, |(end, _)| end);
-    let height = |pos| 1 + inline(app, pos, width).map_or(0, |note| note.rows.len());
-    // The first visible hunk has a reserved header. Each additional hunk needs another row.
-    let mut remaining = app.view.height.saturating_sub(height(top));
+    // Each expanded hunk has a sticky header. A folded hunk occupies only its header.
+    let height = |pos: Position| {
+        if app.reviews.folded(pos.file, pos.hunk) {
+            1
+        } else {
+            2 + inline(app, pos, width).map_or(0, |note| note.rows.len())
+        }
+    };
+    let mut remaining = (app.view.height + 1).saturating_sub(height(top));
     while top > app.view.top && remaining > 0 {
-        let previous = top.offset(hunks, -1);
-        let cost = height(previous) + usize::from(previous.hunk != top.hunk);
+        let previous = top.offset(hunks, &app.reviews, -1);
+        let cost = height(previous) - usize::from(previous.hunk == top.hunk);
         if cost > remaining || previous == top {
             break;
         }
@@ -390,11 +314,32 @@ fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
         if offset >= area.height {
             return;
         }
+        let folded = app.reviews.folded(top.file, index);
+        let active = folded && index == app.position.hunk;
+        let arrow = if folded { "▸" } else { "▾" };
+        let mark = if app.reviews.marked(top.file, index) {
+            "✓"
+        } else {
+            " "
+        };
+        let header = Line::from(vec![
+            format!(" {arrow} ").fg(ACCENT),
+            mark.fg(GREEN),
+            format!(" {}", clean(&hunk.header)).fg(DIM),
+        ]);
+        let label = Paragraph::new(header);
         frame.render_widget(
-            Paragraph::new(format!(" {}", clean(&hunk.header))).fg(DIM),
+            if active {
+                label.bg(SELECT).bold()
+            } else {
+                label
+            },
             row(area, offset),
         );
         offset += 1;
+        if folded {
+            continue;
+        }
         let start = if index == top.hunk { top.line } else { 0 };
         for (line, change) in hunk.rows.iter().enumerate().skip(start) {
             if offset >= area.height {
@@ -405,7 +350,8 @@ fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
                 hunk: index,
                 line,
             };
-            render_change(frame, row(area, offset), app, pos, change);
+            let syntax = app.syntax.state(&app.patch, pos);
+            render_change(frame, row(area, offset), app, pos, change, syntax);
             offset += 1;
             if offset < area.height
                 && let Some(note) = inline(app, pos, area.width)
@@ -425,7 +371,14 @@ fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn render_change(frame: &mut Frame, area: Rect, app: &App, pos: Position, change: &hunk::Row) {
+fn render_change(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    pos: Position,
+    change: &hunk::Row,
+    syntax: crate::syntax::State,
+) {
     let cursor = pos == app.position;
     let selected = pos.hunk == app.position.hunk
         && app.anchor.is_some_and(|start| {
@@ -441,9 +394,9 @@ fn render_change(frame: &mut Frame, area: Rect, app: &App, pos: Position, change
         " "
     };
     let (sign, color, background) = if change.old == 0 {
-        ("+", GREEN, Color::Rgb(24, 49, 39))
+        ("+", GREEN, Color::Rgb(19, 39, 32))
     } else if change.new == 0 {
-        ("-", RED, Color::Rgb(56, 32, 41))
+        ("-", RED, Color::Rgb(47, 28, 36))
     } else {
         (" ", Color::Reset, Color::Reset)
     };
@@ -454,26 +407,23 @@ fn render_change(frame: &mut Frame, area: Rect, app: &App, pos: Position, change
             value.to_string()
         }
     };
-    let gutter = format!(
-        "{marker}{:>5} {:>5} {sign} ",
+    let numbers = format!(
+        "{marker}{:>5} {:>5} ",
         number(change.old),
         number(change.new)
     );
-    let text = app.patch.text(change);
-    let clipped = visible(
-        &text,
-        app.view.left,
-        (area.width as usize).saturating_sub(gutter.width()),
-    );
-    let mut spans = vec![gutter.fg(if note {
-        Color::Yellow
-    } else if cursor {
-        ACCENT
-    } else {
-        DIM
-    })];
-    spans.extend(highlight(&clipped, &app.search));
-    let mut style = Style::default().fg(color).bg(if cursor || selected {
+    let gutter_width = (numbers.width() as u16 + 2).min(area.width);
+    let gutter = Line::from(vec![
+        numbers.fg(if note {
+            Color::Yellow
+        } else if cursor {
+            ACCENT
+        } else {
+            DIM
+        }),
+        sign.fg(color).bold(),
+    ]);
+    let mut style = Style::default().fg(CODE).bg(if cursor || selected {
         SELECT
     } else {
         background
@@ -481,7 +431,46 @@ fn render_change(frame: &mut Frame, area: Rect, app: &App, pos: Position, change
     if cursor && !app.sidebar {
         style = style.add_modifier(Modifier::BOLD);
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+    frame.render_widget(
+        Paragraph::new(gutter).style(style),
+        Rect {
+            width: gutter_width,
+            ..area
+        },
+    );
+
+    let code = Rect {
+        x: area.x + gutter_width,
+        width: area.width - gutter_width,
+        ..area
+    };
+    let left = app.view.left.min(u16::MAX as usize);
+    let text = app.patch.text(change);
+    let prefix = visible(&text, 0, left + code.width as usize);
+    let spans = syntax.highlight(&prefix, app.patch.files[pos.file].path.ends_with(".rs"));
+    frame.render_widget(
+        Paragraph::new(Line::from(spans))
+            .style(style)
+            .scroll((0, left as u16)),
+        code,
+    );
+    if !app.search.is_empty() {
+        let mut previous = 0;
+        let mut column = 0;
+        for (start, hit) in prefix.match_indices(&app.search) {
+            column += prefix[previous..start].width();
+            let begin = column.saturating_sub(left);
+            column += hit.width();
+            let end = column.saturating_sub(left).min(code.width as usize);
+            if begin < end {
+                frame.buffer_mut().set_style(
+                    Rect::new(code.x + begin as u16, area.y, (end - begin) as u16, 1),
+                    Style::default().black().on_yellow(),
+                );
+            }
+            previous = start + hit.len();
+        }
+    }
 }
 
 fn render_prompt(frame: &mut Frame, area: Rect, editor: &Editor) {
@@ -633,11 +622,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         format!(" j/k select   h/l fold/open   v review   {filter}   Tab diff   ? help")
     } else if !app.search.is_empty() {
         format!(" n/N matches   Esc end search   {}", clean(&app.search))
+    } else if app.folded() {
+        " Space expand   r review hunk   v review file   [ ] hunks   n/N files   q output".into()
     } else {
         let info = if app.pr { " i PR " } else { "" };
         let loading = if app.loading { " loading…" } else { "" };
         format!(
-            " {} notes  {info} n/N files   [ ] hunks   f filter   s search   c comment   ? help   q output{loading}",
+            " {} notes {info} n/N files  [ ] hunks  Space fold  r/v review  c comment  ? help  q output{loading}",
             app.comments.len()
         )
     };
