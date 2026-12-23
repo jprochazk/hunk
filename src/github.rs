@@ -135,7 +135,7 @@ fn client() -> Result<Client> {
     auth.set_sensitive(true);
     headers.insert(header::AUTHORIZATION, auth);
     Ok(Client::builder()
-        .user_agent("hunk/0.1")
+        .user_agent(concat!("hunk/", env!("CARGO_PKG_VERSION")))
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))

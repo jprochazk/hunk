@@ -1,6 +1,6 @@
 [package]
 name = "hunk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Review a Git, jj, or GitHub diff one file at a time."
 repository = "https://github.com/jprochazk/hunk"
