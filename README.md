@@ -4,11 +4,58 @@ Review a Git, jj, or GitHub diff one hunk at a time. The UI uses `/dev/tty`.
 When you quit with `q`, hunk prints your comments to stdout. It does not edit
 source files or post comments to GitHub.
 
-## Build
+## Install
 
-Run `cargo build --release` in this directory. The binary is
+### Cargo Binstall
+
+Use [Cargo Binstall](https://github.com/cargo-bins/cargo-binstall) to install
+the prebuilt binary for x86-64 Linux or Apple silicon:
+
+```sh
+cargo binstall --git https://github.com/jprochazk/hunk --strategies crate-meta-data hunk
+```
+
+Binstall reads the manifest from GitHub, not crates.io. The command fails
+rather than compiling from source if the release is unavailable.
+
+### Manual download
+
+Download the archive for your platform from the
+[latest release](https://github.com/jprochazk/hunk/releases/latest):
+
+| Platform | Archive |
+| --- | --- |
+| x86-64 Linux (glibc) | [hunk-x86_64-unknown-linux-gnu.tar.gz](https://github.com/jprochazk/hunk/releases/latest/download/hunk-x86_64-unknown-linux-gnu.tar.gz) |
+| macOS (Apple silicon) | [hunk-aarch64-apple-darwin.tar.gz](https://github.com/jprochazk/hunk/releases/latest/download/hunk-aarch64-apple-darwin.tar.gz) |
+
+Extract `hunk` into a directory on your `PATH`. On Linux, the binary needs
+the D-Bus runtime library. To verify the download and install it with the
+GitHub CLI, set `archive` to the filename for your platform:
+
+```sh
+archive=hunk-x86_64-unknown-linux-gnu.tar.gz
+gh release verify-asset "$archive" -R jprochazk/hunk
+gh attestation verify "$archive" -R jprochazk/hunk \
+  --signer-workflow jprochazk/hunk/.github/workflows/release.yml
+mkdir -p "$HOME/.local/bin"
+tar -xzf "$archive" -C "$HOME/.local/bin" hunk
+```
+
+### Nix
+
+The flake builds hunk from source instead of downloading a release archive.
+
+```sh
+nix profile add github:jprochazk/hunk
+```
+
+### Build from a checkout
+
+Run `cargo build --release --locked` in this directory. The binary is
 `target/release/hunk`. On Linux, the build needs pkg-config and the D-Bus
-development files. The Nix flake builds for x86_64 Linux and Apple silicon.
+development files.
+
+See [RELEASE.md](RELEASE.md) for the release process.
 
 ## Review a diff
 

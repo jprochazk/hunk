@@ -3,6 +3,12 @@ name = "hunk"
 version = "0.1.0"
 edition = "2024"
 description = "Review a Git, jj, or GitHub diff one hunk at a time."
+repository = "https://github.com/jprochazk/hunk"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
 anyhow = "1"
