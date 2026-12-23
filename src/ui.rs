@@ -307,40 +307,49 @@ impl Inline {
     }
 }
 
-fn inline(app: &App, index: usize, width: u16) -> Option<Inline> {
-    if let Some(editor) = &app.editor
-        && let Prompt::Comment(_, last) = editor.kind
-        && last == index
+fn draft(app: &App) -> Option<(Position, &Editor)> {
+    let editor = app.editor.as_ref()?;
+    let Prompt::Comment(start, last) = editor.kind else {
+        return None;
+    };
+    Some((
+        Position {
+            line: last,
+            ..start
+        },
+        editor,
+    ))
+}
+
+fn inline(app: &App, pos: Position, width: u16) -> Option<Inline> {
+    if let Some((end, editor)) = draft(app)
+        && end == pos
     {
         return Some(Inline::layout(&editor.text, Some(editor.cursor), width));
     }
-    let (_, note) = app.comment(Position {
-        line: index,
-        ..app.position
-    })?;
-    (note.last == index).then(|| Inline::layout(&note.text, None, width))
+    let (_, note) = app.comment(pos)?;
+    (note.last == pos.line).then(|| Inline::layout(&note.text, None, width))
 }
 
-fn diff_top(app: &App, width: u16) -> usize {
-    let focus = match app.editor.as_ref().map(|editor| &editor.kind) {
-        Some(Prompt::Comment(_, last)) => *last,
-        _ => app.position.line,
-    };
-    let top = app.view.top.min(focus);
-    let mut remaining = app.view.height;
-    for index in (top..=focus).rev() {
-        let height = 1 + inline(app, index, width).map_or(0, |note| note.rows.len());
-        if height > remaining {
-            return (index + 1).min(focus);
+fn diff_top(app: &App, hunks: &[hunk::Hunk], width: u16) -> Position {
+    let mut top = draft(app).map_or(app.position, |(end, _)| end);
+    let height = |pos| 1 + inline(app, pos, width).map_or(0, |note| note.rows.len());
+    // The first visible hunk has a reserved header. Each additional hunk needs another row.
+    let mut remaining = app.view.height.saturating_sub(height(top));
+    while top > app.view.top && remaining > 0 {
+        let previous = top.offset(hunks, -1);
+        let cost = height(previous) + usize::from(previous.hunk != top.hunk);
+        if cost > remaining || previous == top {
+            break;
         }
-        remaining -= height;
+        remaining -= cost;
+        top = previous;
     }
     top
 }
 
 fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
-    let pos = app.position;
-    let Some(file) = app.patch.files.get(pos.file) else {
+    let Some(file) = app.patch.files.get(app.position.file) else {
         let message = if app.loading {
             " Loading diff…"
         } else {
@@ -349,23 +358,17 @@ fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(message).fg(DIM), area);
         return;
     };
-    let viewed = if app.hunk_reviewed() { "✓ " } else { "" };
-    let label = if file.hunks.is_empty() {
-        format!(" {viewed}{}", file.path)
+    let viewed = if app.file_reviewed(app.position.file) {
+        "✓ "
     } else {
-        format!(
-            " {viewed}{}/{}  {}",
-            pos.hunk + 1,
-            file.hunks.len(),
-            file.path
-        )
+        ""
     };
+    let label = format!(" {viewed}{}", file.path);
     frame.render_widget(
         Paragraph::new(label).bold().bg(BAR).fg(ACCENT),
         row(area, 0),
     );
-    app.view.top = diff_top(app, area.width);
-    let Some(hunk) = app.current() else {
+    if file.hunks.is_empty() {
         for (index, detail) in file
             .details
             .iter()
@@ -378,89 +381,107 @@ fn render_diff(frame: &mut Frame, area: Rect, app: &mut App) {
             );
         }
         return;
-    };
-    frame.render_widget(
-        Paragraph::new(format!(" {}", clean(&hunk.header))).fg(DIM),
-        row(area, 1),
-    );
-    let mut offset = 2;
-    for (index, change) in hunk.rows.iter().enumerate().skip(app.view.top) {
+    }
+
+    let top = diff_top(app, &file.hunks, area.width);
+    app.view.top = top;
+    let mut offset = 1;
+    for (index, hunk) in file.hunks.iter().enumerate().skip(top.hunk) {
         if offset >= area.height {
-            break;
-        }
-        let cursor = index == pos.line;
-        let selected = app
-            .anchor
-            .is_some_and(|start| (start.min(pos.line)..=start.max(pos.line)).contains(&index));
-        let note = app.comment(Position { line: index, ..pos }).is_some();
-        let marker = if note {
-            "●"
-        } else if cursor {
-            "›"
-        } else {
-            " "
-        };
-        let (sign, color, background) = if change.old == 0 {
-            ("+", GREEN, Color::Rgb(24, 49, 39))
-        } else if change.new == 0 {
-            ("-", RED, Color::Rgb(56, 32, 41))
-        } else {
-            (" ", Color::Reset, Color::Reset)
-        };
-        let number = |value: u32| {
-            if value == 0 {
-                String::new()
-            } else {
-                value.to_string()
-            }
-        };
-        let gutter = format!(
-            "{marker}{:>5} {:>5} {sign} ",
-            number(change.old),
-            number(change.new)
-        );
-        let text = app.patch.text(change);
-        let clipped = visible(
-            &text,
-            app.view.left,
-            (area.width as usize).saturating_sub(gutter.width()),
-        );
-        let mut spans = vec![gutter.fg(if note {
-            Color::Yellow
-        } else if cursor {
-            ACCENT
-        } else {
-            DIM
-        })];
-        spans.extend(highlight(&clipped, &app.search));
-        let mut style = Style::default().fg(color).bg(if cursor || selected {
-            SELECT
-        } else {
-            background
-        });
-        if cursor && !app.sidebar {
-            style = style.add_modifier(Modifier::BOLD);
+            return;
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(style),
+            Paragraph::new(format!(" {}", clean(&hunk.header))).fg(DIM),
             row(area, offset),
         );
         offset += 1;
-        if offset < area.height
-            && let Some(note) = inline(app, index, area.width)
-        {
-            let height = note.rows.len().min((area.height - offset) as usize) as u16;
-            note.draw(
-                frame,
-                Rect {
-                    y: area.y + offset,
-                    height,
-                    ..area
-                },
-            );
-            offset += height;
+        let start = if index == top.hunk { top.line } else { 0 };
+        for (line, change) in hunk.rows.iter().enumerate().skip(start) {
+            if offset >= area.height {
+                return;
+            }
+            let pos = Position {
+                file: app.position.file,
+                hunk: index,
+                line,
+            };
+            render_change(frame, row(area, offset), app, pos, change);
+            offset += 1;
+            if offset < area.height
+                && let Some(note) = inline(app, pos, area.width)
+            {
+                let height = note.rows.len().min((area.height - offset) as usize) as u16;
+                note.draw(
+                    frame,
+                    Rect {
+                        y: area.y + offset,
+                        height,
+                        ..area
+                    },
+                );
+                offset += height;
+            }
         }
     }
+}
+
+fn render_change(frame: &mut Frame, area: Rect, app: &App, pos: Position, change: &hunk::Row) {
+    let cursor = pos == app.position;
+    let selected = pos.hunk == app.position.hunk
+        && app.anchor.is_some_and(|start| {
+            let end = app.position.line;
+            (start.min(end)..=start.max(end)).contains(&pos.line)
+        });
+    let note = app.comment(pos).is_some();
+    let marker = if note {
+        "●"
+    } else if cursor {
+        "›"
+    } else {
+        " "
+    };
+    let (sign, color, background) = if change.old == 0 {
+        ("+", GREEN, Color::Rgb(24, 49, 39))
+    } else if change.new == 0 {
+        ("-", RED, Color::Rgb(56, 32, 41))
+    } else {
+        (" ", Color::Reset, Color::Reset)
+    };
+    let number = |value: u32| {
+        if value == 0 {
+            String::new()
+        } else {
+            value.to_string()
+        }
+    };
+    let gutter = format!(
+        "{marker}{:>5} {:>5} {sign} ",
+        number(change.old),
+        number(change.new)
+    );
+    let text = app.patch.text(change);
+    let clipped = visible(
+        &text,
+        app.view.left,
+        (area.width as usize).saturating_sub(gutter.width()),
+    );
+    let mut spans = vec![gutter.fg(if note {
+        Color::Yellow
+    } else if cursor {
+        ACCENT
+    } else {
+        DIM
+    })];
+    spans.extend(highlight(&clipped, &app.search));
+    let mut style = Style::default().fg(color).bg(if cursor || selected {
+        SELECT
+    } else {
+        background
+    });
+    if cursor && !app.sidebar {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
 }
 
 fn render_prompt(frame: &mut Frame, area: Rect, editor: &Editor) {
@@ -528,10 +549,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         };
         frame.render_widget(Paragraph::new(title).bg(BAR).fg(ACCENT), row(content, 0));
         app.view.height = content.height as usize - 1;
-        keep_visible(&mut app.view.top, app.selected, app.view.height);
+        keep_visible(&mut app.picker_top, app.selected, app.view.height);
         for (index, pull) in list
             .iter()
-            .skip(app.view.top)
+            .skip(app.picker_top)
             .take(app.view.height)
             .enumerate()
         {
@@ -544,7 +565,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             );
             let line = Paragraph::new(item);
             frame.render_widget(
-                if app.selected == app.view.top + index {
+                if app.selected == app.picker_top + index {
                     line.bg(SELECT)
                 } else {
                     line
@@ -603,11 +624,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         format!(" Error: {}", clean(error))
     } else if app.pulls.is_some() {
         " j/k select    Enter open    q quit".into()
+    } else if app.sidebar {
+        let filter = if app.tree.filter.is_empty() {
+            "f filter"
+        } else {
+            "Esc clear filter"
+        };
+        format!(" j/k select   h/l fold/open   v review   {filter}   Tab diff   ? help")
+    } else if !app.search.is_empty() {
+        format!(" n/N matches   Esc end search   {}", clean(&app.search))
     } else {
         let info = if app.pr { " i PR " } else { "" };
         let loading = if app.loading { " loading…" } else { "" };
         format!(
-            " {} notes  {info} [ ] hunks   f files   s search   c comment   ? help   q output{loading}",
+            " {} notes  {info} n/N files   [ ] hunks   f filter   s search   c comment   ? help   q output{loading}",
             app.comments.len()
         )
     };

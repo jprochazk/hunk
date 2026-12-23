@@ -125,7 +125,7 @@ def main():
         name = f"lib/change{number}.py".encode()
         os.write(terminal.pipe, b"--- a/"+name+b"\n+++ b/"+name+b"\n@@ -0,0 +1,100 @@\n"+100*b"+added\n")
     os.close(terminal.pipe)
-    terminal.expect(b"newsecond")
+    terminal.expect(b"replacement")
     terminal.read(None, 0.1)
     if Path("/proc/self/stat").exists():
         before = ticks(terminal.pid)

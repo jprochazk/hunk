@@ -1,6 +1,6 @@
 # hunk
 
-Review a Git, jj, or GitHub diff one hunk at a time. The UI uses `/dev/tty`.
+Review a Git, jj, or GitHub diff one file at a time. The UI uses `/dev/tty`.
 When you quit with `q`, hunk prints your comments to stdout. It does not edit
 source files or post comments to GitHub.
 
@@ -72,8 +72,9 @@ files unless Git ignores them. Hunk leaves the Git index unchanged.
 Use `-r` to choose another revision. A range such as `-r main..HEAD`
 shows only committed changes.
 
-The UI opens before the diff command finishes. Hunk shows complete lines as
-they arrive. The first hunk appears when the source provides it.
+The diff pane shows all hunks in the selected file. You can scroll across
+hunk boundaries or jump directly to a hunk. The UI shows complete lines as
+they arrive, without waiting for the whole diff.
 
 ## Review a pull request
 
@@ -123,11 +124,13 @@ arguments to hunk.
 | `j` / `k`, `d` / `u` | Move by a line or half a page. |
 | `h`, `Tab` | Focus the tree or switch panes. |
 | `h` / `l`, `Enter` | Fold a directory, expand it, or open a file. |
-| `[` / `]` | Open the previous or next hunk at the top. |
+| `[` / `]` | Jump to the previous or next hunk within the current file. |
+| `n` / `N` | Open the next or previous file in the diff pane. During a search, move between matches instead. |
 | `<` / `>`, `0` | Scroll horizontally or reset the scroll position. |
-| `v` | Toggle review for the selected file in the tree or the current hunk in the diff. |
+| `v` | Toggle review for the whole file without moving the cursor. |
 | `f` | Filter paths by substring or glob, such as `*.rs` or `src/**/*.rs`. |
-| `s`, `n` / `N` | Search the filtered diff and move between matches. |
+| `s` | Search the filtered diff. |
+| `Esc` | Clear the filter in the tree or end the search in the diff pane. |
 | `V` | Start or cancel a range on the same side of a hunk. |
 | `c` | Write or edit a comment below the selected line or range. |
 | `x` | Delete the comment. |

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fmt::Write,
 };
 
@@ -16,9 +16,30 @@ pub struct Position {
     pub line: usize,
 }
 
+impl Position {
+    pub fn offset(mut self, hunks: &[Hunk], mut delta: isize) -> Self {
+        while let Some(hunk) = hunks.get(self.hunk) {
+            let below = hunk.rows.len().saturating_sub(self.line + 1);
+            if delta < -(self.line as isize) && self.hunk > 0 {
+                delta += self.line as isize + 1;
+                self.hunk -= 1;
+                self.line = hunks[self.hunk].rows.len().saturating_sub(1);
+            } else if delta > below as isize && self.hunk + 1 < hunks.len() {
+                delta -= below as isize + 1;
+                self.hunk += 1;
+                self.line = 0;
+            } else {
+                self.line = shift(self.line, delta, hunk.rows.len());
+                break;
+            }
+        }
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct View {
-    pub top: usize,
+    pub top: Position,
     pub left: usize,
     pub height: usize,
 }
@@ -72,12 +93,6 @@ impl Editor {
 }
 
 #[derive(Default)]
-struct FileReview {
-    whole: bool,
-    exceptions: HashSet<usize>,
-}
-
-#[derive(Default)]
 pub struct App {
     pub patch: Patch,
     pub position: Position,
@@ -86,7 +101,7 @@ pub struct App {
     pub sidebar: bool,
     pub anchor: Option<usize>,
     pub comments: BTreeMap<Position, Comment>,
-    reviews: HashMap<usize, FileReview>,
+    reviews: HashSet<usize>,
     pub editor: Option<Editor>,
     pub search: String,
     pub status: String,
@@ -95,6 +110,7 @@ pub struct App {
     pub discard: bool,
     pub pulls: Option<Vec<Pull>>,
     pub selected: usize,
+    pub picker_top: usize,
     pub pr: bool,
     pub info: Option<String>,
     pub overlay: Option<Overlay>,
@@ -144,31 +160,13 @@ impl App {
     }
 
     pub fn file_reviewed(&self, file: usize) -> bool {
-        self.reviews.get(&file).is_some_and(|review| {
-            if review.whole {
-                review.exceptions.is_empty()
-            } else {
-                let count = self.patch.files[file].hunks.len();
-                count > 0 && review.exceptions.len() == count
-            }
-        })
-    }
-
-    pub fn hunk_reviewed(&self) -> bool {
-        self.reviews
-            .get(&self.position.file)
-            .is_some_and(|review| review.whole != review.exceptions.contains(&self.position.hunk))
+        self.reviews.contains(&file)
     }
 
     fn toggle_file(&mut self, file: usize) {
-        let whole = !self.file_reviewed(file);
-        self.reviews.insert(
-            file,
-            FileReview {
-                whole,
-                ..FileReview::default()
-            },
-        );
+        if !self.reviews.remove(&file) {
+            self.reviews.insert(file);
+        }
     }
 
     pub fn comment(&self, pos: Position) -> Option<(Position, &Comment)> {
@@ -199,7 +197,7 @@ impl App {
 
     fn focus(&mut self, position: Position) {
         self.position = position;
-        self.view.top = position.line;
+        self.view.top = position;
         self.view.left = 0;
         self.anchor = None;
         self.sidebar = false;
@@ -215,56 +213,51 @@ impl App {
             self.selected = shift(self.selected, delta, list.len());
         } else if self.sidebar {
             self.tree.cursor = shift(self.tree.cursor, delta, self.tree.entries.len());
-        } else if let Some(hunk) = self.current() {
-            self.position.line = shift(self.position.line, delta, hunk.rows.len());
+        } else if let Some(file) = self.patch.files.get(self.position.file) {
+            let next = self.position.offset(&file.hunks, delta);
+            if next.hunk != self.position.hunk {
+                self.anchor = None;
+            }
+            self.position = next;
         }
     }
 
-    fn step(&mut self, forward: bool) {
-        let pos = self.position;
-        if !self.sidebar {
-            let count = self
-                .current()
-                .map_or(0, |_| self.patch.files[pos.file].hunks.len());
-            if forward && pos.hunk + 1 < count || !forward && pos.hunk > 0 {
-                let hunk = if forward { pos.hunk + 1 } else { pos.hunk - 1 };
-                self.focus(Position {
-                    hunk,
-                    line: 0,
-                    ..pos
-                });
-                return;
-            }
-        }
-        let index = if self.sidebar {
-            self.tree
-                .entries
-                .get(self.tree.cursor)
-                .map(|_| self.tree.cursor)
-        } else {
-            self.tree.index(pos.file)
+    fn step_hunk(&mut self, delta: isize) {
+        let Some(file) = self.patch.files.get(self.position.file) else {
+            return;
         };
-        let Some(index) = index else { return };
-        let next = if forward {
-            self.tree.entries[index + 1..]
-                .iter()
-                .find_map(|entry| entry.file)
-        } else {
-            self.tree.entries[..index]
-                .iter()
-                .rev()
-                .find_map(|entry| entry.file)
-        };
-        if let Some(file) = next {
-            let hunk = if forward {
-                0
-            } else {
-                self.patch.files[file].hunks.len().saturating_sub(1)
-            };
+        let hunk = shift(self.position.hunk, delta, file.hunks.len());
+        if hunk != self.position.hunk {
             self.focus(Position {
-                file,
                 hunk,
                 line: 0,
+                ..self.position
+            });
+        }
+    }
+
+    fn step_file(&mut self, forward: bool) {
+        if !self.search.is_empty() {
+            self.find(forward, false);
+            return;
+        }
+        let entries = &self.tree.entries;
+        let current = if self.sidebar {
+            entries.get(self.tree.cursor).map(|_| self.tree.cursor)
+        } else {
+            self.tree.index(self.position.file)
+        };
+        let next = if forward {
+            let start = current.map_or(0, |index| index + 1);
+            entries[start..].iter().find_map(|entry| entry.file)
+        } else {
+            let end = current.unwrap_or(entries.len());
+            entries[..end].iter().rev().find_map(|entry| entry.file)
+        };
+        if let Some(file) = next {
+            self.focus(Position {
+                file,
+                ..Position::default()
             });
         }
     }
@@ -364,11 +357,7 @@ impl App {
                 match key.code {
                     Esc | Char('c') if ctrl || key.code == Esc => {
                         if let Prompt::Filter(old) = editor.kind {
-                            self.tree.set_filter(&old);
-                            self.tree.sync(&self.patch.files, self.position.file);
-                            if let Some(index) = self.tree.index(self.position.file) {
-                                self.tree.cursor = index;
-                            }
+                            self.tree.set_filter(if ctrl { &old } else { "" });
                         }
                         return;
                     }
@@ -489,13 +478,18 @@ impl App {
                 ));
             }
             Char('s') => self.editor = Some(Editor::new(Prompt::Search, "")),
-            Char('n') => self.find(true, false),
-            Char('N') => self.find(false, false),
-            Char(']') => self.step(true),
-            Char('[') => self.step(false),
+            Char('n') => self.step_file(true),
+            Char('N') => self.step_file(false),
+            Char(']') => self.step_hunk(1),
+            Char('[') => self.step_hunk(-1),
             Tab => self.sidebar = !self.sidebar,
+            Esc if self.sidebar => {
+                if !self.tree.filter.is_empty() {
+                    self.tree.set_filter("");
+                }
+            }
             Esc => {
-                self.sidebar = false;
+                self.search.clear();
                 self.anchor = None;
             }
             Char('h') | Left if !self.sidebar => self.sidebar = true,
@@ -522,12 +516,7 @@ impl App {
             Char('>') => self.view.left = self.view.left.saturating_add(8),
             Char('<') => self.view.left = self.view.left.saturating_sub(8),
             Char('0') => self.view.left = 0,
-            Char('v') if self.current().is_some() => {
-                let review = self.reviews.entry(self.position.file).or_default();
-                if !review.exceptions.remove(&self.position.hunk) {
-                    review.exceptions.insert(self.position.hunk);
-                }
-            }
+            Char('v') if !self.patch.files.is_empty() => self.toggle_file(self.position.file),
             Char('V') => self.anchor = self.anchor.is_none().then_some(self.position.line),
             Char('c') => self.edit_comment(),
             Char('x') => {
@@ -548,11 +537,13 @@ d u         Move half a page.
 g G         Go to the start or end.
 h Tab       Focus the file tree.
 h l Enter   Fold, expand, or open a file.
-[ ]         Open the previous or next hunk.
+[ ]         Jump to the previous or next hunk in this file.
+n N         Open the next or previous file, or move between search matches.
 < > 0       Scroll left, right, or reset.
 f /         Filter paths by substring or glob.
-s n N       Search text, then find the next or previous match.
-v           Toggle review for the selected file or the current hunk.
+s           Search the filtered diff.
+Esc         Clear the tree filter or end a search in the diff.
+v           Toggle review for the whole file without moving.
 V           Start or cancel a line selection.
 c           Write or edit a comment.
 x           Delete the current comment.
