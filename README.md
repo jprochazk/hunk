@@ -43,6 +43,30 @@ Hunk checks `GH_TOKEN`, `GITHUB_TOKEN`, the GitHub CLI configuration, and
 the system keyring. It does not run `gh`. Hunk streams the full diff from
 GitHub while a separate request fetches PR details. Press `i` to see them.
 
+## Pi extension
+
+The `/review` command opens hunk from [Pi](https://pi.dev/). When you quit
+with `q`, Pi appends your comments to the prompt editor without sending them.
+
+Make sure that `hunk` is on your `PATH` before you start Pi. The following
+command installs the extension, not the binary:
+
+```sh
+pi install git:github.com/jprochazk/hunk
+```
+
+In a running Pi session, run `/reload` to load the extension.
+
+```text
+/review
+/review -r @-
+/review pr
+/review pr 42 -R owner/repo
+```
+
+With no arguments, `/review` runs `hunk -r @`. Otherwise, Pi passes your
+arguments to hunk.
+
 ## Keys
 
 | Keys | Action |
