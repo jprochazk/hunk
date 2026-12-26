@@ -308,6 +308,7 @@ impl App {
             self.focus(position);
         } else {
             self.status = format!("No match for {}", self.search);
+            self.search.clear();
         }
     }
 
@@ -489,20 +490,24 @@ impl App {
                     &self.tree.filter,
                 ));
             }
-            Char('s') => self.editor = Some(Editor::new(Prompt::Search, "")),
+            Char('s') => {
+                self.search.clear();
+                self.editor = Some(Editor::new(Prompt::Search, ""));
+            }
             Char('n') => self.step_file(true),
             Char('N') => self.step_file(false),
             Char(']') => self.step_hunk(1),
             Char('[') => self.step_hunk(-1),
             Tab => self.sidebar = !self.sidebar,
-            Esc if self.sidebar => {
-                if !self.tree.filter.is_empty() {
-                    self.tree.set_filter("");
-                }
-            }
             Esc => {
                 self.search.clear();
-                self.anchor = None;
+                if self.sidebar {
+                    if !self.tree.filter.is_empty() {
+                        self.tree.set_filter("");
+                    }
+                } else {
+                    self.anchor = None;
+                }
             }
             Char('h') | Left if !self.sidebar => self.sidebar = true,
             _ if self.sidebar => {
@@ -572,7 +577,7 @@ n N         Open the next or previous file, or move between search matches.
 < > 0       Scroll left, right, or reset.
 f /         Filter paths by substring or glob.
 s           Search the filtered diff.
-Esc         Clear the tree filter or end a search in the diff.
+Esc         End the search. In the tree, also clear the filter.
 v           Toggle review for the whole file without moving.
 r           Toggle review for this hunk without folding it.
 Space       Fold or expand this hunk.

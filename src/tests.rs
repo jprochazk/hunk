@@ -216,6 +216,45 @@ fn file_navigation_returns_to_the_diff_and_search_takes_precedence() {
 }
 
 #[test]
+fn failed_search_reports_once_and_releases_file_navigation() {
+    for prefix in ["", "h"] {
+        let mut app = reviewer();
+        press(&mut app, prefix);
+        press(&mut app, "smissing\n");
+        assert_eq!(app.status, "No match for missing");
+        assert!(app.search.is_empty());
+        press(&mut app, "n");
+        assert!(app.status.is_empty());
+        assert_eq!(app.position.file, 1);
+        press(&mut app, "smissing\n\x1bN");
+        assert_eq!(app.position.file, 0);
+    }
+}
+
+#[test]
+fn cancelling_a_second_search_does_not_restore_the_previous_query() {
+    for cancel in ["\x1b", "\u{3}"] {
+        let mut app = reviewer();
+        press(&mut app, "sold\nsnew");
+        press(&mut app, cancel);
+        assert!(app.editor.is_none());
+        assert!(app.search.is_empty());
+        press(&mut app, "n");
+        assert_eq!(app.position.file, 1);
+    }
+}
+
+#[test]
+fn escape_in_the_tree_ends_search_without_changing_focus() {
+    let mut app = reviewer();
+    press(&mut app, "sold\nh\x1b");
+    assert!(app.sidebar);
+    assert!(app.search.is_empty());
+    press(&mut app, "n");
+    assert_eq!(app.position.file, 1);
+}
+
+#[test]
 fn streaming_never_changes_the_active_hunk() {
     let mut app = reviewer();
     press(&mut app, "]jcmarker\nh");

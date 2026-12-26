@@ -160,7 +160,7 @@ arguments to hunk.
 | Space | Fold or expand the current hunk. |
 | `f` | Filter paths by substring or glob, such as `*.rs` or `src/**/*.rs`. |
 | `s` | Search the filtered diff. |
-| `Esc` | Clear the filter in the tree or end the search in the diff pane. |
+| `Esc` | End the search in either pane. In the tree, also clear the filter. |
 | `V` | Start or cancel a range on the same side of a hunk. |
 | `c` | Write or edit a comment below the selected line or range. |
 | `x` | Delete the comment. |
